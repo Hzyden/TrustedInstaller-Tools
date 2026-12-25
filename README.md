@@ -58,6 +58,38 @@ Use at your own risk.
 
 ---
 
+## Screenshots
+
+> _Placeholders — drop in your own images. Commit them under an `assets/` (or `docs/`) folder and update the paths below, or just drag them into the GitHub README editor._
+
+**The launcher menu**
+
+![Launcher menu](assets/launcher-menu.png)
+
+**A TrustedInstaller PowerShell console** — `whoami /groups` showing `NT SERVICE\TrustedInstaller` enabled:
+
+![TrustedInstaller console](assets/ti-console.png)
+
+**Registry Editor running as TrustedInstaller**, opened on `HKLM\SECURITY` — a key even Administrators can't normally access:
+
+![Regedit on HKLM\SECURITY](assets/regedit-security.png)
+
+**The right-click menu** — "Run as TrustedInstaller" and "Import as TrustedInstaller":
+
+![Right-click menu](assets/context-menu.png)
+
+---
+
+## Antivirus & SmartScreen
+
+Because these tools legitimately manipulate the TrustedInstaller token — the highest-privilege context in Windows — security software may flag that *capability* as "riskware," "HackTool," or "potentially unwanted." That's expected for anything in this category (NSudo, PowerRun, PsExec and similar all trip the same heuristics): it's a reaction to **what the tool can do**, not evidence that it's malicious.
+
+What should actually reassure you: **there are no binaries here.** It's all plain PowerShell with inline C# — you can read exactly what runs before you run it, and verify it yourself. Don't take my word for it; read the source.
+
+Windows SmartScreen or a "publisher could not be verified" prompt can also appear on downloaded scripts because of the Mark of the Web — see [Getting started](#getting-started) for the one-line `Unblock-File` fix.
+
+---
+
 ## The launcher
 
 `TrustedInstaller Launcher.ps1` presents a menu:
@@ -117,6 +149,10 @@ $exitCode = Run-Trusted -FilePath 'C:\tools\worker.ps1' -NoWindow -TimeoutSecond
 # Treat extra exit codes as success (e.g. DISM 3010 = reboot required)
 Run-Trusted "dism /online /cleanup-image /restorehealth" -SuccessExitCodes 0,3010
 ```
+
+The module's self-test (`test-helper.ps1`) exercising `Run-Trusted` end to end — Command mode, File mode, exit-code handling, the timeout teardown, and the alias:
+
+![Run-Trusted test harness](assets/test-harness.png)
 
 Full help is built in:
 ```powershell
