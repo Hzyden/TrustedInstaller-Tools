@@ -8,7 +8,7 @@ This repo contains two independent pieces:
 
 | File | What it is |
 | --- | --- |
-| **`TrustedInstaller Launcher.ps1`** | A standalone, interactive menu launcher. Opens TrustedInstaller consoles and windows, runs scripts/programs as TI, imports `.reg` files, and can add right-click context-menu entries. |
+| **`TrustedInstaller-Launcher.ps1`** | A standalone, interactive menu launcher. Opens TrustedInstaller consoles and windows, runs scripts/programs as TI, imports `.reg` files, and can add right-click context-menu entries. |
 | **`TrustedInstaller.psm1`** | A reusable module exposing **`Run-Trusted`** (alias of `Invoke-Trusted`), a helper for running a command or file as TrustedInstaller from inside your own scripts. |
 
 They are separate tools with separate implementations — use the launcher interactively, or drop the module into a script.
@@ -44,15 +44,15 @@ Use at your own risk.
 
 ## Getting started
 
-1. Download `TrustedInstaller Launcher.ps1` (and, if you want the module, `TrustedInstaller.psm1`).
+1. Download `TrustedInstaller-Launcher.ps1` (and, if you want the module, `TrustedInstaller.psm1`).
 2. **Unblock the files.** Files downloaded from the internet carry a "Mark of the Web" and PowerShell may refuse to run them, or Windows may show a "publisher could not be verified" prompt. Clear it with:
    ```powershell
    Get-ChildItem *.ps1,*.psm1 | Unblock-File
    ```
    (or right-click each file → **Properties** → check **Unblock** → OK).
-3. Run the launcher (quote the path — the name has a space):
+3. Run the launcher:
    ```powershell
-   powershell -ExecutionPolicy Bypass -File ".\TrustedInstaller Launcher.ps1"
+   powershell -ExecutionPolicy Bypass -File .\TrustedInstaller-Launcher.ps1
    ```
    It will prompt for elevation (UAC) and open the menu.
 
@@ -90,7 +90,7 @@ Windows SmartScreen or a "publisher could not be verified" prompt can also appea
 
 ## The launcher
 
-`TrustedInstaller Launcher.ps1` presents a menu:
+`TrustedInstaller-Launcher.ps1` presents a menu:
 
 | Option | Action |
 | --- | --- |
