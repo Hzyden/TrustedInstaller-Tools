@@ -60,8 +60,6 @@ Use at your own risk.
 
 ## Screenshots
 
-> _Placeholders — drop in your own images. Commit them under an `assets/` (or `docs/`) folder and update the paths below, or just drag them into the GitHub README editor._
-
 **The launcher menu**
 
 ![Launcher menu](assets/launcher-menu.png)
@@ -150,7 +148,7 @@ $exitCode = Run-Trusted -FilePath 'C:\tools\worker.ps1' -NoWindow -TimeoutSecond
 Run-Trusted "dism /online /cleanup-image /restorehealth" -SuccessExitCodes 0,3010
 ```
 
-The module's self-test (`test-helper.ps1`) exercising `Run-Trusted` end to end — Command mode, File mode, exit-code handling, the timeout teardown, and the alias:
+The module's self-test exercising `Run-Trusted` end to end — Command mode, File mode, exit-code handling, the timeout teardown, and the alias:
 
 ![Run-Trusted test harness](assets/test-harness.png)
 
