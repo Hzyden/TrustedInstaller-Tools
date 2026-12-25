@@ -47,7 +47,10 @@ param(
 
     # Install / remove the right-click entries (HKCU).
     [switch]$RegisterContextMenu,
-    [switch]$UnregisterContextMenu
+    [switch]$UnregisterContextMenu,
+
+    # Internal: set on the self-elevated relaunch to guard against a relaunch loop.
+    [switch]$Relaunched
 )
 
 # ============================================================
@@ -130,6 +133,46 @@ function Get-TICmdPath {
     Join-Path $env:WINDIR 'System32\cmd.exe'
 }
 
+# Resolve a program reference to a full path. A rooted path is returned as-is; a
+# bare name (cmd.exe, notepad) is looked up on PATH, because CreateProcessAsUserW
+# does not search PATH for a non-null application name and would fail with Win32 2.
+function Resolve-TIProgram {
+    param([string]$Program)
+    if ([string]::IsNullOrWhiteSpace($Program)) { return $Program }
+    if ([System.IO.Path]::IsPathRooted($Program)) { return $Program }
+    $cmd = Get-Command -Name $Program -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.Source) { return $cmd.Source }
+    return $Program
+}
+
+# winlogon PID for token duplication, preferring one in the caller's own session.
+function Get-TIWinlogonPid {
+    $sid = -1
+    try { $sid = (Get-Process -Id $PID).SessionId } catch { }
+    $wl  = Get-Process -Name 'winlogon' -ErrorAction Stop
+    $m   = $wl | Where-Object { $_.SessionId -eq $sid } | Select-Object -First 1
+    if (-not $m) { $m = $wl | Select-Object -First 1 }
+    return [int]$m.Id
+}
+
+# If the TrustedInstaller service is set to Disabled, switch it to demand-start so
+# it can be started. Returns $true when it changed the value, so the caller can
+# restore SERVICE_DISABLED afterward.
+function Enable-TIServiceIfDisabled {
+    try {
+        $start = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\TrustedInstaller' -Name Start -ErrorAction Stop).Start
+        if ($start -eq 4) {
+            Set-Service -Name 'TrustedInstaller' -StartupType Manual -ErrorAction Stop
+            return $true
+        }
+    } catch { }
+    return $false
+}
+
+function Restore-TIServiceDisabled {
+    try { Set-Service -Name 'TrustedInstaller' -StartupType Disabled -ErrorAction Stop } catch { }
+}
+
 # Quote a single argument per the Windows (CommandLineToArgvW) rules.
 function ConvertTo-TIArg {
     param([string]$Argument)
@@ -183,13 +226,15 @@ function Resolve-TILaunch {
             $cmd = Get-TICmdPath
             $runSwitch = if ($KeepOpen) { '/k' } else { '/c' }
             # /s + outer quotes => cmd strips the first and last quote and runs the rest verbatim.
-            $inner = (ConvertTo-TIArg $Path) + $argTail
+            # Quote the path explicitly so &, ^, (, ) in a space-free path aren't split by cmd.
+            $inner = ('"{0}"' -f $Path) + $argTail
             $cl = (ConvertTo-TIArg $cmd) + ' /d /s ' + $runSwitch + ' "' + $inner + '"'
             return [pscustomobject]@{ App = $cmd; CommandLine = $cl }
         }
         default {
-            $cl = (ConvertTo-TIArg $Path) + $argTail
-            return [pscustomobject]@{ App = $Path; CommandLine = $cl }
+            $resolved = Resolve-TIProgram $Path
+            $cl = (ConvertTo-TIArg $resolved) + $argTail
+            return [pscustomobject]@{ App = $resolved; CommandLine = $cl }
         }
     }
 }
@@ -298,6 +343,38 @@ namespace TrustedInstallerInterop
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr handle);
 
+        // --- session targeting, SCM PID lookup, token verification ---
+        [DllImport("kernel32.dll")]
+        private static extern int GetCurrentProcessId();
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool ProcessIdToSessionId(uint pid, out uint sessionId);
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr LocalFree(IntPtr p);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool CheckTokenMembership(IntPtr token, IntPtr sid, out bool isMember);
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool ConvertStringSidToSidW(string sid, out IntPtr psid);
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr OpenSCManagerW(string machine, string db, uint access);
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr OpenServiceW(IntPtr scm, string name, uint access);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool QueryServiceStatusEx(IntPtr svc, int level, IntPtr buf, uint size, out uint needed);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool CloseServiceHandle(IntPtr h);
+
+        private const uint SC_MANAGER_CONNECT = 0x0001, SERVICE_QUERY_STATUS = 0x0004;
+        private const int  SC_STATUS_PROCESS_INFO = 0;
+        private const uint SERVICE_RUNNING = 0x00000004;
+        private const string TRUSTEDINSTALLER_SID = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SERVICE_STATUS_PROCESS
+        {
+            public uint dwServiceType, dwCurrentState, dwControlsAccepted, dwWin32ExitCode;
+            public uint dwServiceSpecificExitCode, dwCheckPoint, dwWaitHint, dwProcessId, dwServiceFlags;
+        }
+
         private const uint TOKEN_DUPLICATE = 0x0002, TOKEN_QUERY = 0x0008, TOKEN_ADJUST_PRIVILEGES = 0x0020;
         private const uint MAXIMUM_ALLOWED = 0x02000000;
         private const uint PROCESS_QUERY_INFORMATION = 0x0400; // required by OpenProcessToken (LIMITED is not enough)
@@ -354,9 +431,69 @@ namespace TrustedInstallerInterop
         //   visible == true : retarget the duplicated token to the active console session and show a window.
         //   wait    == true : wait for exit and return the exit code (Job Object tears the tree down on
         //                     timeout). wait == false: fire-and-forget, return the child PID.
+        // Native SCM query for the TrustedInstaller PID (no WMI dependency; works on
+        // stripped builds where Winmgmt is disabled).
+        public static int GetServiceProcessId(string serviceName)
+        {
+            IntPtr scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+            if (scm == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "OpenSCManagerW");
+            try
+            {
+                IntPtr svc = OpenServiceW(scm, serviceName, SERVICE_QUERY_STATUS);
+                if (svc == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "OpenServiceW");
+                try
+                {
+                    int size = Marshal.SizeOf(typeof(SERVICE_STATUS_PROCESS));
+                    IntPtr buf = Marshal.AllocHGlobal(size);
+                    try
+                    {
+                        uint needed;
+                        if (!QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, buf, (uint)size, out needed))
+                            throw new Win32Exception(Marshal.GetLastWin32Error(), "QueryServiceStatusEx");
+                        SERVICE_STATUS_PROCESS st = (SERVICE_STATUS_PROCESS)Marshal.PtrToStructure(buf, typeof(SERVICE_STATUS_PROCESS));
+                        if (st.dwCurrentState != SERVICE_RUNNING || st.dwProcessId == 0) return 0;
+                        return unchecked((int)st.dwProcessId);
+                    }
+                    finally { Marshal.FreeHGlobal(buf); }
+                }
+                finally { CloseServiceHandle(svc); }
+            }
+            finally { CloseServiceHandle(scm); }
+        }
+
+        // Verify a primary token actually belongs to TrustedInstaller, closing the PID-reuse
+        // race between the SCM query and OpenProcess. The TrustedInstaller SID is an enabled
+        // GROUP in the token (the user is SYSTEM), so check group membership, not the user.
+        private static void AssertTrustedInstallerToken(IntPtr token)
+        {
+            IntPtr expected;
+            if (!ConvertStringSidToSidW(TRUSTEDINSTALLER_SID, out expected))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "ConvertStringSidToSid");
+            IntPtr imp = IntPtr.Zero;
+            try
+            {
+                // CheckTokenMembership needs an impersonation token; primToken is primary.
+                if (!DuplicateTokenEx(token, TOKEN_QUERY, IntPtr.Zero, SecurityImpersonation, TokenImpersonation, out imp))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "DuplicateTokenEx(membership check)");
+                bool isMember;
+                if (!CheckTokenMembership(imp, expected, out isMember))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "CheckTokenMembership");
+                if (!isMember)
+                    throw new LaunchStageException(LaunchStage.OpenTI, 0, "The opened token is not TrustedInstaller (possible PID reuse)");
+            }
+            finally
+            {
+                if (imp != IntPtr.Zero) CloseHandle(imp);
+                LocalFree(expected);
+            }
+        }
+
         public static int Launch(int systemPid, int trustedInstallerPid, string applicationName,
             string commandLine, bool visible, bool wait, uint timeoutMs, string workingDirectory)
         {
+            if (commandLine != null && commandLine.Length > 32000)
+                throw new ArgumentException("Command line exceeds the Win32 limit of 32767 characters.");
+
             EnableSelfPrivilege("SeDebugPrivilege");
             EnableSelfPrivilege("SeImpersonatePrivilege");
 
@@ -396,6 +533,9 @@ namespace TrustedInstallerInterop
                     if (!DuplicateTokenEx(tiToken, MAXIMUM_ALLOWED, IntPtr.Zero, SecurityImpersonation, TokenPrimary, out primToken))
                     { int e = Marshal.GetLastWin32Error(); throw new LaunchStageException(LaunchStage.OpenTI, e, "DuplicateTokenEx(TrustedInstaller primary)"); }
 
+                    // Verify the TI token before use, closing the SCM-query/OpenProcess PID-reuse race.
+                    AssertTrustedInstallerToken(primToken);
+
                     // --- Step 3: startup info + creation flags ---
                     STARTUPINFO si = new STARTUPINFO();
                     si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
@@ -421,9 +561,13 @@ namespace TrustedInstallerInterop
                     //     and hidden processes: lpDesktop is winsta0\default (the interactive desktop),
                     //     and a Session-0 token cannot access it, so CreateProcessAsUser would fail with
                     //     ERROR_ACCESS_DENIED (5) on a hidden launch that skipped the retarget. ---
-                    uint sess = WTSGetActiveConsoleSessionId();
+                    // Prefer the caller's own session so the window lands on the interactive
+                    // desktop even over RDP / Fast User Switching; fall back to the console.
+                    uint sess;
+                    if (!ProcessIdToSessionId((uint)GetCurrentProcessId(), out sess) || sess == 0)
+                        sess = WTSGetActiveConsoleSessionId();
                     if (sess == INVALID_SESSION)
-                        throw new InvalidOperationException("No active console session to launch the TrustedInstaller process in.");
+                        throw new InvalidOperationException("No interactive session to launch the TrustedInstaller process in.");
                     if (!SetTokenInformation(primToken, TokenSessionId, ref sess, sizeof(uint)))
                         throw new Win32Exception(Marshal.GetLastWin32Error(), "SetTokenInformation(TokenSessionId)");
 
@@ -459,10 +603,13 @@ namespace TrustedInstallerInterop
                 uint w = WaitForSingleObject(pi.hProcess, timeoutMs);
                 if (w == WAIT_TIMEOUT)
                 {
-                    TerminateJobObject(job, WAIT_TIMEOUT);
+                    if (!TerminateJobObject(job, WAIT_TIMEOUT))
+                        throw new Win32Exception(Marshal.GetLastWin32Error(), "TerminateJobObject(timeout)");
                     WaitForSingleObject(pi.hProcess, 5000);
                     Stopwatch sw = Stopwatch.StartNew();
                     while (JobActiveProcesses(job) > 0 && sw.ElapsedMilliseconds < 5000) { Thread.Sleep(25); }
+                    if (JobActiveProcesses(job) > 0)
+                        throw new TimeoutException("TrustedInstaller child exceeded the timeout; some child processes could not be terminated.");
                     throw new TimeoutException("TrustedInstaller child exceeded the timeout and was terminated.");
                 }
                 if (w == WAIT_FAILED)
@@ -524,48 +671,53 @@ function Invoke-AsTrustedInstaller {
     [uint32]$timeoutMs = [uint32]::MaxValue
     if ($TimeoutSeconds -gt 0) { $timeoutMs = [uint32]($TimeoutSeconds * 1000) }
 
-    # A SYSTEM helper process whose token we duplicate to reach SYSTEM (needed to open the TI token).
-    $sysPid = [int]((Get-Process -Name 'winlogon' -ErrorAction Stop | Select-Object -First 1).Id)
-
-    $result = $null
-    for ($attempt = 0; $attempt -lt 2; $attempt++) {
-        $svc = Get-Service -Name 'TrustedInstaller' -ErrorAction Stop
-        if ($svc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::StopPending) {
-            $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(20))
-            $svc.Refresh()
-        }
-        if ($svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Running) {
-            if ($svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::StartPending) {
-                Start-Service -Name 'TrustedInstaller' -ErrorAction Stop
+    # Temporarily enable the service if the build left it Disabled; restore afterward.
+    $restoreDisabled = Enable-TIServiceIfDisabled
+    try {
+        $result = $null
+        for ($attempt = 0; $attempt -lt 2; $attempt++) {
+            $svc = Get-Service -Name 'TrustedInstaller' -ErrorAction Stop
+            if ($svc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::StopPending) {
+                $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(20))
+                $svc.Refresh()
             }
-            $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(20))
-        }
-
-        $tiPid = [int]((Get-CimInstance -ClassName Win32_Service -Filter "Name='TrustedInstaller'" -ErrorAction Stop).ProcessId)
-        if ($tiPid -le 0) {
-            if ($attempt -eq 0) { Start-Sleep -Milliseconds 200; continue }
-            throw 'TrustedInstaller service is running but no process ID was reported.'
-        }
-
-        try {
-            $result = [TrustedInstallerInterop.Launcher]::Launch(
-                $sysPid, $tiPid, $ApplicationPath, $CommandLine, [bool]$Visible, [bool]$Wait, $timeoutMs, $WorkingDirectory)
-            break
-        }
-        catch {
-            $stageEx = if ($_.Exception -is [TrustedInstallerInterop.Launcher+LaunchStageException]) { $_.Exception }
-                       elseif ($_.Exception.InnerException -is [TrustedInstallerInterop.Launcher+LaunchStageException]) { $_.Exception.InnerException }
-                       else { $null }
-            if ($attempt -eq 0 -and $stageEx -and
-                $stageEx.Stage -eq [TrustedInstallerInterop.Launcher+LaunchStage]::OpenTI) {
-                # TrustedInstaller may have cycled between the PID query and the open; retry once with a fresh PID.
-                Start-Sleep -Milliseconds 200
-                continue
+            if ($svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Running) {
+                if ($svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::StartPending) {
+                    Start-Service -Name 'TrustedInstaller' -ErrorAction Stop
+                }
+                $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(20))
             }
-            throw
+
+            $tiPid = [TrustedInstallerInterop.Launcher]::GetServiceProcessId('TrustedInstaller')
+            if ($tiPid -le 0) {
+                if ($attempt -eq 0) { Start-Sleep -Milliseconds 200; continue }
+                throw 'TrustedInstaller service is running but no process ID was reported.'
+            }
+
+            try {
+                # Re-read winlogon each attempt (session-aware) so a retry never reuses a dead PID.
+                $result = [TrustedInstallerInterop.Launcher]::Launch(
+                    (Get-TIWinlogonPid), $tiPid, $ApplicationPath, $CommandLine, [bool]$Visible, [bool]$Wait, $timeoutMs, $WorkingDirectory)
+                break
+            }
+            catch {
+                $stageEx = if ($_.Exception -is [TrustedInstallerInterop.Launcher+LaunchStageException]) { $_.Exception }
+                           elseif ($_.Exception.InnerException -is [TrustedInstallerInterop.Launcher+LaunchStageException]) { $_.Exception.InnerException }
+                           else { $null }
+                if ($attempt -eq 0 -and $stageEx -and
+                    $stageEx.Stage -eq [TrustedInstallerInterop.Launcher+LaunchStage]::OpenTI) {
+                    # TrustedInstaller may have cycled between the PID query and the open; retry once with a fresh PID.
+                    Start-Sleep -Milliseconds 200
+                    continue
+                }
+                throw
+            }
         }
+        return $result
     }
-    return $result
+    finally {
+        if ($restoreDisabled) { Restore-TIServiceDisabled }
+    }
 }
 
 #endregion
@@ -780,7 +932,7 @@ function Start-TILauncherMenu {
         catch {
             $ex = $_.Exception
             while ($ex.InnerException) { $ex = $ex.InnerException }
-            $code = if ($ex -is [System.ComponentModel.Win32Exception]) { " (Win32 error $($ex.NativeErrorCode))" } else { '' }
+            $code = if ($ex -is [System.ComponentModel.Win32Exception] -and $ex.NativeErrorCode -ne 0) { " (Win32 error $($ex.NativeErrorCode))" } else { '' }
             Write-Host ("  ERROR: " + $ex.Message + $code) -ForegroundColor Red
         }
     }
@@ -806,11 +958,15 @@ try {
     $needsRelaunch = (-not [Environment]::Is64BitProcess) -or
                      (-not (Test-TIAdministrator)) -or
                      ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne [System.Threading.ApartmentState]::STA)
+    # Guard against an infinite relaunch loop if elevation/STA never takes effect.
+    if ($needsRelaunch -and $Relaunched) {
+        throw 'Could not obtain an elevated, 64-bit, STA session after relaunching.'
+    }
     if ($needsRelaunch) {
         $exe = Get-TIElevationHost
-        $argList = @('-NoLogo', '-NoProfile', '-Sta', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath))
-        if ($PSBoundParameters.ContainsKey('RunTI'))   { $argList += @('-RunTI',   ('"{0}"' -f $RunTI)) }
-        if ($PSBoundParameters.ContainsKey('ImportTI')) { $argList += @('-ImportTI', ('"{0}"' -f $ImportTI)) }
+        $argList = @('-NoLogo', '-NoProfile', '-Sta', '-ExecutionPolicy', 'Bypass', '-File', (ConvertTo-TIArg $PSCommandPath), '-Relaunched')
+        if ($PSBoundParameters.ContainsKey('RunTI'))   { $argList += @('-RunTI',   (ConvertTo-TIArg $RunTI)) }
+        if ($PSBoundParameters.ContainsKey('ImportTI')) { $argList += @('-ImportTI', (ConvertTo-TIArg $ImportTI)) }
         Start-Process -FilePath $exe -ArgumentList $argList -Verb RunAs -ErrorAction Stop | Out-Null
         exit 0
     }

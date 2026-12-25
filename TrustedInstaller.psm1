@@ -8,7 +8,7 @@
 #  checking. This file only relocates it so consumer scripts don't each
 #  embed the full implementation.
 #
-#  Command mode crosses the Session-0 boundary over "Interwire": a per-call,
+#  Command mode crosses the Session-0 boundary over "Interconnect": a per-call,
 #  ACL-locked ProgramData folder that carries the command in (Command.txt /
 #  SuccessExitCodes.txt) and any failure back out (Error.txt).
 #
@@ -42,7 +42,7 @@
     Command mode. A command string run as TrustedInstaller in a hidden child.
 
 .PARAMETER FilePath
-    File mode. Path to a .ps1/.exe/.bat/.cmd to launch as TrustedInstaller.
+    File mode. Path to a .ps1 script to launch as TrustedInstaller.
 
 .PARAMETER Arguments
     File mode. Arguments for the file, as an array (each quoted individually).
@@ -61,7 +61,9 @@
     DISM (3010 = success, reboot required) or robocopy (0-7 = success).
 
 .PARAMETER TimeoutSeconds
-    Maximum seconds to wait. Default 120 for -Command, unlimited (0) for -FilePath.
+    Maximum seconds to wait. Default 120 for -Command, 600 for -FilePath. Pass 0 for
+    unlimited (a prompting script runs in an invisible Session-0 console, so an
+    unlimited File-mode run can hang indefinitely).
 
 .PARAMETER LegacyNativeExitHandling
     Command mode. Opt out of the automatic intermediate native exit-code checks;
@@ -121,7 +123,7 @@ function Invoke-Trusted {
         # checks; File mode uses it for -ThrowOnNonZeroExit.
         [int[]]$SuccessExitCodes = @(0),
 
-        # Default: 120 seconds for -Command, unlimited (0) for -FilePath.
+        # Default: 120 seconds for -Command, 600 for -FilePath (pass 0 for unlimited).
         [ValidateRange(0, 2147483)]
         [int]$TimeoutSeconds = 0,
 
@@ -166,6 +168,7 @@ function Invoke-Trusted {
     $errorFile = $null
     $targetReadLock = $null
     $service = $null
+    $restoreTIDisabled = $false
     try {
         if ($commandMode) {
             # Match the original Run-Trusted timeout and no-window behavior.
@@ -178,15 +181,15 @@ function Invoke-Trusted {
             if (-not $programData -or -not (Test-Path -LiteralPath $programData -PathType Container)) {
                 throw 'Cannot find the ProgramData directory for the TrustedInstaller worker.'
             }
-            # Interwire channel: a per-call folder that carries the command in (Command.txt /
+            # Interconnect channel: a per-call folder that carries the command in (Command.txt /
             # SuccessExitCodes.txt) and any failure back out (Error.txt), across the Session-0 boundary.
-            $workerDir   = Join-Path $programData ('Interwire-' + [guid]::NewGuid().ToString('N'))
+            $workerDir   = Join-Path $programData ('Interconnect-' + [guid]::NewGuid().ToString('N'))
             $workerFile  = Join-Path $workerDir 'Invoke-Worker.ps1'
             $commandFile = Join-Path $workerDir 'Command.txt'
             $successFile = Join-Path $workerDir 'SuccessExitCodes.txt'
             $errorFile   = Join-Path $workerDir 'Error.txt'
 
-            # Lock down the Interwire folder as it is created, before writing any
+            # Lock down the Interconnect folder as it is created, before writing any
             # code that the TrustedInstaller child will execute.
             $acl = New-Object System.Security.AccessControl.DirectorySecurity
             $acl.SetAccessRuleProtection($true, $false)
@@ -310,6 +313,11 @@ try {
     }
     $tiBlock = [scriptblock]::Create($tiText)
     $global:LASTEXITCODE = 0
+    # Keep -Stop so a failing cmdlet (e.g. Remove-Item access denied) terminates and is
+    # reported via Error.txt rather than silently returning exit 0. On PowerShell 7.3+
+    # this also stops native stderr from interacting with -Stop; native success is still
+    # judged by the exit code (Assert-TINativeExit / the $LASTEXITCODE check below).
+    $global:PSNativeCommandUseErrorActionPreference = $false
     & $tiBlock
     if ($tiAccepted -notcontains $LASTEXITCODE) {
         $nativeExitCode = [int]$LASTEXITCODE
@@ -333,7 +341,9 @@ exit 0
             $resolvedWorkingDirectory = $workerDir
         }
         else {
-            $effectiveTimeout = $TimeoutSeconds
+            # File mode defaults to a finite timeout so an interactive/prompting script in the
+            # invisible Session-0 console can't hang forever; pass -TimeoutSeconds 0 for unlimited.
+            $effectiveTimeout = if ($PSBoundParameters.ContainsKey('TimeoutSeconds')) { $TimeoutSeconds } else { 600 }
             $effectiveNoWindow = [bool]$NoWindow
 
             # Literal script paths; no wildcard expansion.
@@ -342,7 +352,7 @@ exit 0
                 throw "The target is not a file: $scriptFile"
             }
             if ([System.IO.Path]::GetExtension($scriptFile) -ine '.ps1') {
-                throw 'FilePath must point to a PowerShell .ps1 script.'
+                throw 'FilePath accepts a .ps1 script. For an .exe, .bat/.cmd, or .reg, use -Command (e.g. Run-Trusted -Command "reg import C:\path\file.reg"); for a visible window, use the GUI or CLI launcher.'
             }
             # Hold a read handle until the child exits. Deny ordinary write/delete
             # access while retaining the original script path and PSScriptRoot.
@@ -507,6 +517,9 @@ exit 0
             [DllImport("kernel32.dll", SetLastError = true)]
             private static extern IntPtr OpenProcess(uint access, bool inherit, int processId);
 
+            [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+            private static extern bool QueryFullProcessImageNameW(IntPtr process, int flags, StringBuilder exeName, ref int size);
+
             [DllImport("kernel32.dll", SetLastError = true)]
             private static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
 
@@ -667,14 +680,37 @@ exit 0
                 return result.ToString();
             }
 
+            // Verify the resolved TrustedInstaller PID is actually TrustedInstaller.exe before using
+            // it as the child's parent, closing the SCM-query/OpenProcess PID-reuse race. Opening the
+            // TI token to check its SID is denied in this admin context, so verify by image name.
+            private static void AssertTrustedInstallerProcess(IntPtr processHandle, int expectedPid)
+            {
+                StringBuilder sb = new StringBuilder(1024);
+                int cap = sb.Capacity;
+                if (!QueryFullProcessImageNameW(processHandle, 0, sb, ref cap))
+                    throw new LaunchStageException(LaunchStage.OpenParent, Marshal.GetLastWin32Error(), "QueryFullProcessImageName(TrustedInstaller)");
+                string actual = sb.ToString();
+                string expected = System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"servicing\TrustedInstaller.exe");
+                if (!actual.Equals(expected, StringComparison.OrdinalIgnoreCase))
+                    throw new LaunchStageException(LaunchStage.OpenParent, 0,
+                        "TrustedInstaller PID resolved to '" + actual + "', not '" + expected + "' (possible PID reuse)");
+                // The held parent handle blocks PID recycling, so if SCM still reports this PID it is
+                // provably the same TrustedInstaller instance - fully closing the query/open race.
+                if (GetServiceProcessId("TrustedInstaller") != expectedPid)
+                    throw new LaunchStageException(LaunchStage.OpenParent, 0,
+                        "TrustedInstaller service PID changed during launch (possible PID reuse)");
+            }
+
             public static int Run(int trustedInstallerPid, string powershellPath, string scriptPath,
                 string[] arguments, string rawArgumentList, bool noWindow, uint timeoutMs,
                 string workingDirectory)
             {
                 EnableDebugPrivilege();
 
-                // PROCESS_CREATE_PROCESS: sufficient for the parent-process attribute.
-                IntPtr parent = OpenProcess(0x0080, false, trustedInstallerPid);
+                // PROCESS_CREATE_PROCESS (parent attribute) + PROCESS_QUERY_LIMITED_INFORMATION
+                // (verify the image below). Admin + SeDebugPrivilege can obtain both.
+                IntPtr parent = OpenProcess(0x0080 | 0x1000, false, trustedInstallerPid);
                 if (parent == IntPtr.Zero)
                     throw new LaunchStageException(LaunchStage.OpenParent, Marshal.GetLastWin32Error(),
                         "Cannot open TrustedInstaller process");
@@ -685,6 +721,10 @@ exit 0
                 PROCESS_INFORMATION child = new PROCESS_INFORMATION();
                 try
                 {
+                    // Confirm the PID really is TrustedInstaller before inheriting from it (inside the
+                    // try so the parent handle is still closed on failure); retryable on a PID change.
+                    AssertTrustedInstallerProcess(parent, trustedInstallerPid);
+
                     // No KILL_ON_JOB_CLOSE: normal completion leaves intentionally detached
                     // grandchildren alive, while timeout tears down the full tree via TerminateJobObject.
                     job = CreateJobObjectW(IntPtr.Zero, null);
@@ -805,6 +845,14 @@ exit 0
             $timeoutMilliseconds = [uint32]($effectiveTimeout * 1000)
         }
 
+        # Temporarily enable the service if the build left it Disabled; restored in finally.
+        try {
+            if ((Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\TrustedInstaller' -Name Start -ErrorAction Stop).Start -eq 4) {
+                Set-Service -Name 'TrustedInstaller' -StartupType Manual -ErrorAction Stop
+                $restoreTIDisabled = $true
+            }
+        } catch { }
+
         $exitCode = $null
         for ($launchAttempt = 0; $launchAttempt -lt 2; $launchAttempt++) {
             if ($service) { $service.Dispose(); $service = $null }
@@ -897,6 +945,9 @@ exit 0
         }
         if ($service) {
             $service.Dispose()
+        }
+        if ($restoreTIDisabled) {
+            try { Set-Service -Name 'TrustedInstaller' -StartupType Disabled -ErrorAction Stop } catch { }
         }
         if ($workerDir -and (Test-Path -LiteralPath $workerDir -PathType Container)) {
             try {
