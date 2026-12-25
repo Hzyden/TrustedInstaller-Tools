@@ -10,7 +10,7 @@ Under the hood it doesn't cut the corners most scripts in this space do:
 
 - **Fail-closed and `binPath`-safe.** Impersonation reverts fail-closed — if `RevertToSelf` ever fails, the process `FailFast`s instead of continuing on a leftover elevated token — and it never rewrites the TrustedInstaller service's `binPath` (the fragile hijack that can brick the service).
 - **Serious error handling.** Failures are stage-aware and carry the real Win32 error code, a Job Object tears down the entire child process tree on timeout, and a launch retries automatically if the TrustedInstaller service cycles out from under it mid-launch.
-- **Interwire.** The helper marshals commands across the invisible Session-0 boundary over a named, per-call file bridge: ACL-locked to SYSTEM + Administrators *before* anything is written, the command passed **as data** (no command-line injection), the TrustedInstaller identity asserted before it runs, and any failure re-thrown back in your own session instead of vanishing.
+- **Interconnect.** The helper marshals commands across the invisible Session-0 boundary over a named, per-call file bridge: ACL-locked to SYSTEM + Administrators *before* anything is written, the command passed **as data** (no command-line injection), the TrustedInstaller identity asserted before it runs, and any failure re-thrown back in your own session instead of vanishing.
 - **Real windows, not Session 0.** Token duplication plus a session retarget puts TrustedInstaller consoles and apps on your actual desktop rather than stranding them in the invisible service session.
 
 This repo contains three independent pieces:
@@ -228,20 +228,20 @@ The **GUI** reuses this exact core for TrustedInstaller and extends it two ways:
 
 It opens the TrustedInstaller process (with `SeDebugPrivilege`) for `PROCESS_CREATE_PROCESS` access and sets it as the new process's parent via the `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` startup attribute. The kernel then creates the child **as a child of TrustedInstaller**, and it **inherits TrustedInstaller's token automatically** — no token is ever opened, duplicated, or impersonated. Notably, this **does not touch the service's `binPath`** (a common but fragile and dangerous technique that can brick the service).
 
-Because the child inherits from a Session-0 parent, it also lands in **Session 0** — invisible by design, which is exactly right for a helper that runs hidden. But that isolation is also the catch: the parent-process trick gets a TrustedInstaller process *started*, but it gives you **no live channel to it**. The child is a separate, hidden process in another session — you can't hand it a PowerShell script block, and you can't read its output in-process. So Command mode marshals everything across the boundary with a small file bridge called **Interwire**.
+Because the child inherits from a Session-0 parent, it also lands in **Session 0** — invisible by design, which is exactly right for a helper that runs hidden. But that isolation is also the catch: the parent-process trick gets a TrustedInstaller process *started*, but it gives you **no live channel to it**. The child is a separate, hidden process in another session — you can't hand it a PowerShell script block, and you can't read its output in-process. So Command mode marshals everything across the boundary with a small file bridge called **Interconnect**.
 
-For each call, `Run-Trusted` stands up an Interwire channel: a **per-call temp folder** under `ProgramData` whose files pass data in and out:
+For each call, `Run-Trusted` stands up an Interconnect channel: a **per-call temp folder** under `ProgramData` whose files pass data in and out:
 
 - **In →** your command is written verbatim to `Command.txt`, and the accepted exit codes to `SuccessExitCodes.txt`. A generic worker script (`Invoke-Worker.ps1`) is what actually runs as TrustedInstaller; it **reads your command as *data* and executes it** (`[scriptblock]::Create` on the file's text). The command is never interpolated into a command line, which sidesteps all the quoting and injection pitfalls of building one.
 - **Out ←** the worker normalizes an accepted result to exit 0 and, on *any* failure (a terminating error **or** a disallowed native exit code), writes the details to `Error.txt`. After the child exits, your admin-side `Run-Trusted` call treats **the presence of `Error.txt`** (or a non-zero exit) as the authoritative failure signal, reads it, and **re-throws the failure in your own session** — so a problem deep inside the hidden TI process surfaces as a normal PowerShell error to your script instead of vanishing.
 
-Interwire is why the helper works at all across the Session-0 boundary, and it's built to be safe:
+Interconnect is why the helper works at all across the Session-0 boundary, and it's built to be safe:
 
 - The temp folder is **ACL-locked to SYSTEM + Administrators only** *before* `Command.txt` is written, so a non-admin can't race in and swap out what TrustedInstaller is about to execute.
 - The worker **asserts the TrustedInstaller identity is actually present and enabled in its token before executing anything** — if the inheritance silently failed, it aborts rather than run your payload as the wrong identity.
 - The child tree is torn down on timeout via a Job Object, and the launch retries once on a mid-launch service cycle.
 
-(File mode is simpler — it launches a `.ps1`/`.exe` directly and reads the exit code back, so it doesn't need Interwire.)
+(File mode is simpler — it launches a `.ps1`/`.exe` directly and reads the exit code back, so it doesn't need Interconnect.)
 
 ### How they differ
 
