@@ -4,14 +4,24 @@ Run programs, consoles, scripts, and registry files as **`NT SERVICE\TrustedInst
 
 It's my take on a modern, pure-PowerShell answer to utilities like **NSudo** and **PowerRun**: where those ship as compiled binaries you simply have to trust, everything here lives in the script — readable and auditable before you ever run it.
 
-This repo contains two independent pieces:
+![TrustedInstaller Launcher GUI](assets/gui.png)
+
+Under the hood it doesn't cut the corners most scripts in this space do:
+
+- **Fail-closed and `binPath`-safe.** Impersonation reverts fail-closed — if `RevertToSelf` ever fails, the process `FailFast`s instead of continuing on a leftover elevated token — and it never rewrites the TrustedInstaller service's `binPath` (the fragile hijack that can brick the service).
+- **Serious error handling.** Failures are stage-aware and carry the real Win32 error code, a Job Object tears down the entire child process tree on timeout, and a launch retries automatically if the TrustedInstaller service cycles out from under it mid-launch.
+- **Interwire.** The helper marshals commands across the invisible Session-0 boundary over a named, per-call file bridge: ACL-locked to SYSTEM + Administrators *before* anything is written, the command passed **as data** (no command-line injection), the TrustedInstaller identity asserted before it runs, and any failure re-thrown back in your own session instead of vanishing.
+- **Real windows, not Session 0.** Token duplication plus a session retarget puts TrustedInstaller consoles and apps on your actual desktop rather than stranding them in the invisible service session.
+
+This repo contains three independent pieces:
 
 | File | What it is |
 | --- | --- |
-| **`TrustedInstaller-Launcher.ps1`** | A standalone, interactive menu launcher. Opens TrustedInstaller consoles and windows, runs scripts/programs as TI, imports `.reg` files, and can add right-click context-menu entries. |
-| **`TrustedInstaller.psm1`** | A reusable module exposing **`Run-Trusted`** (alias of `Invoke-Trusted`), a helper for running a command or file as TrustedInstaller from inside your own scripts. |
+| **`TrustedInstaller-Launcher.ps1`** | **GUI.** A graphical launcher — run any program, script, or `.reg` file as **Administrator, SYSTEM, or TrustedInstaller**, with privilege and hidden/visible options, one-click quick-launch buttons, and the right-click menu toggle. |
+| **`TrustedInstaller-CLI.ps1`** | **Console.** An interactive menu launcher — TrustedInstaller consoles and windows, run scripts/programs, import `.reg` files, and add the right-click context-menu entries. |
+| **`TrustedInstaller.psm1`** | **Module.** Exposes **`Run-Trusted`** (alias of `Invoke-Trusted`), a helper for running a command or file as TrustedInstaller from inside your own scripts. |
 
-They are separate tools with separate implementations — use the launcher interactively, or drop the module into a script.
+Use the GUI or the console launcher interactively, or drop the module into a script.
 
 ---
 
@@ -44,25 +54,25 @@ Use at your own risk.
 
 ## Getting started
 
-1. Download `TrustedInstaller-Launcher.ps1` (and, if you want the module, `TrustedInstaller.psm1`).
+1. Download `TrustedInstaller-Launcher.ps1` (the GUI). The console `TrustedInstaller-CLI.ps1` and the `TrustedInstaller.psm1` module are optional.
 2. **Unblock the files.** Files downloaded from the internet carry a "Mark of the Web" and PowerShell may refuse to run them, or Windows may show a "publisher could not be verified" prompt. Clear it with:
    ```powershell
    Get-ChildItem *.ps1,*.psm1 | Unblock-File
    ```
    (or right-click each file → **Properties** → check **Unblock** → OK).
-3. Run the launcher:
+3. Run it:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\TrustedInstaller-Launcher.ps1
    ```
-   It will prompt for elevation (UAC) and open the menu.
+   It prompts for elevation (UAC) and opens the window. Prefer a text menu? Run `TrustedInstaller-CLI.ps1` the same way.
 
 ---
 
 ## Screenshots
 
-**The launcher menu**
+**The CLI menu** (`TrustedInstaller-CLI.ps1`)
 
-![Launcher menu](assets/launcher-menu.png)
+![CLI menu](assets/launcher-menu.png)
 
 **A TrustedInstaller PowerShell console** — `whoami /groups` showing `NT SERVICE\TrustedInstaller` enabled:
 
@@ -88,9 +98,26 @@ Windows SmartScreen or a "publisher could not be verified" prompt can also appea
 
 ---
 
-## The launcher
+## The GUI (`TrustedInstaller-Launcher.ps1`)
 
-`TrustedInstaller-Launcher.ps1` presents a menu:
+A graphical front-end built on the same core. Pick an identity at the top — **Administrator, SYSTEM, or TrustedInstaller** — then:
+
+- **Program / Arguments / Working dir** with Browse — runs any `.exe`, auto-wraps `.ps1` / `.bat` / `.cmd`, and imports a `.reg` file when you point it at one.
+- **All privileges** — enable every privilege the token holds before launching.
+- **Hidden (wait for exit code)** — run hidden and get the exit code back; otherwise the program opens in a visible window. Hidden launches run on a background thread, so a long-running or input-waiting process never freezes the window.
+- **Quick launch** — one click for Command Prompt, PowerShell, Registry Editor, or File Explorer as the selected identity.
+- **Right-click menu toggle** — the same "Run as TrustedInstaller" / "Import as TrustedInstaller" entries as the CLI, and it reflects whether they're already registered when it opens.
+
+Just run it (it self-elevates):
+```powershell
+powershell -ExecutionPolicy Bypass -File .\TrustedInstaller-Launcher.ps1
+```
+
+---
+
+## The CLI (`TrustedInstaller-CLI.ps1`)
+
+`TrustedInstaller-CLI.ps1` presents a menu:
 
 | Option | Action |
 | --- | --- |
@@ -178,11 +205,11 @@ Do **not** copy the `Export-ModuleMember` line — that only works inside a modu
 
 ## How it works
 
-Both tools share the same starting point: they make sure the **`TrustedInstaller` service is running** (it stops itself a few seconds after going idle, so it's started on demand and waited for), then find its **process ID** via the Service Control Manager. From there they diverge — the launcher *duplicates* TrustedInstaller's token, while the helper makes the kernel *inherit* it. Each method fits what that tool needs to do.
+The tools share the same starting point: they make sure the **`TrustedInstaller` service is running** (it stops itself a few seconds after going idle, so it's started on demand and waited for), then find its **process ID** via the Service Control Manager. From there they diverge — the two launchers *duplicate* TrustedInstaller's token, while the helper makes the kernel *inherit* it. Each method fits what that tool needs to do.
 
-### Launcher — token duplication + session redirect
+### Launcher core — token duplication + session redirect
 
-The launcher's goal is a **real, visible** TrustedInstaller window on your interactive desktop. A service like TrustedInstaller runs in **Session 0**, which is isolated and has no visible desktop, so simply spawning a child there would be invisible. The launcher works around that by duplicating the token and moving it into your session:
+Both the **GUI** and the **CLI** share this core. Its goal is a **real, visible** TrustedInstaller window on your interactive desktop. A service like TrustedInstaller runs in **Session 0**, which is isolated and has no visible desktop, so simply spawning a child there would be invisible. The launcher works around that by duplicating the token and moving it into your session:
 
 1. **Become SYSTEM first.** Enable `SeDebugPrivilege`, open a SYSTEM process (`winlogon.exe`), duplicate its token, and impersonate it. This step exists because the **TrustedInstaller process token's security descriptor grants access to SYSTEM, not to Administrators** — so even an elevated admin with `SeDebugPrivilege` can open the TI *process* but gets `ERROR_ACCESS_DENIED (5)` on `OpenProcessToken`. You have to *be* SYSTEM to open that token.
 2. **Duplicate the TrustedInstaller token.** Now running as SYSTEM, open the TrustedInstaller process, `OpenProcessToken`, and `DuplicateTokenEx` it into a new **primary token** suitable for process creation.
@@ -192,6 +219,8 @@ The launcher's goal is a **real, visible** TrustedInstaller window on your inter
 Privileges enabled along the way: `SeDebugPrivilege` (open the process/token), `SeImpersonatePrivilege` (impersonate SYSTEM), `SeAssignPrimaryTokenPrivilege` + `SeIncreaseQuotaPrivilege` (required by `CreateProcessAsUser`), and `SeTcbPrivilege` (the session retarget).
 
 For **waited** launches (e.g. `.reg` import), the child is created suspended and assigned to a **Job Object**, so a timeout can call `TerminateJobObject` and take down the **entire child process tree**, not just the top process; the real exit code is read back with `GetExitCodeProcess`. **Fire-and-forget** launches just return the new PID. If the service happens to cycle between the PID lookup and opening it, the launch **retries once** with a fresh PID.
+
+The **GUI** reuses this exact core for TrustedInstaller and extends it two ways: **SYSTEM** (it duplicates the SYSTEM token it already borrowed in step 1 into a primary token, instead of opening the TI token) and **Administrator** (launched directly, since the GUI is already elevated). An optional *all privileges* step enables every privilege the chosen token holds before the process is created.
 
 ### Helper — parent-process token inheritance
 
