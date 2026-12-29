@@ -66,16 +66,49 @@ function Test-TIAdministrator {
     finally { $id.Dispose() }
 }
 
+# Locate a real, launchable 64-bit PowerShell 7 executable - never the MSIX app-
+# execution alias (a per-user reparse point under WindowsApps). The alias does NOT
+# resolve under a SYSTEM/TrustedInstaller token and can misbehave in some elevated
+# contexts, so we always resolve a concrete exe. Order: the running host if this
+# session is itself 64-bit PS7 (exact same binary; also covers portable/ZIP), then
+# the canonical per-machine MSI path, then the MSIX package's real install location,
+# then PATH as a last resort. Returns $null when none is found.
+function Find-TIPwsh7 {
+    if ($PSVersionTable.PSEdition -eq 'Core' -and $PSHOME -and [Environment]::Is64BitProcess) {
+        $running = Join-Path $PSHOME 'pwsh.exe'
+        if (Test-Path -LiteralPath $running -PathType Leaf) { return $running }
+    }
+    $pf = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+    if ($pf) {
+        $canonical = Join-Path $pf 'PowerShell\7\pwsh.exe'
+        if (Test-Path -LiteralPath $canonical -PathType Leaf) { return $canonical }
+    }
+    # MSIX / Store install: resolve the package's real exe, not the alias. Only
+    # reached from Windows PowerShell 5.1 (where Get-AppxPackage is in-box); a PS7
+    # caller is already handled by the running-host branch above. Get-AppxPackage may
+    # be absent on a stripped build - the try/catch falls through to PATH if so.
+    try {
+        $pkg = Get-AppxPackage -Name 'Microsoft.PowerShell' -ErrorAction SilentlyContinue |
+            Sort-Object -Property @{ Expression = { [version]$_.Version } } -Descending |
+            Select-Object -First 1
+        if ($pkg -and $pkg.InstallLocation) {
+            $msix = Join-Path $pkg.InstallLocation 'pwsh.exe'
+            if (Test-Path -LiteralPath $msix -PathType Leaf) { return $msix }
+        }
+    } catch { }
+    $cmd = Get-Command 'pwsh.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.Source) { return $cmd.Source }
+    return $null
+}
+
 # Locate a usable PowerShell host for launching things as TI/SYSTEM/Admin:
-# prefer Windows PowerShell 5.1 (what most scripts target today), then
-# PowerShell 7 so it keeps working on machines without 5.1. Returns $null
+# prefer Windows PowerShell 5.1 (what most scripts target today), then a real
+# PowerShell 7 exe so it keeps working on machines without 5.1. Returns $null
 # when none is found.
 function Find-TIPowerShell {
     $win = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     if (Test-Path -LiteralPath $win) { return $win }
-    $cmd = Get-Command 'pwsh.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd -and $cmd.Source) { return $cmd.Source }
-    return $null
+    return (Find-TIPwsh7)
 }
 
 function Get-TIPowerShellPath {
@@ -85,17 +118,14 @@ function Get-TIPowerShellPath {
 }
 
 # The 64-bit PowerShell host to relaunch under for elevation. Prefers 64-bit
-# Windows PowerShell 5.1, then 64-bit PowerShell 7 so it works on a box
-# without 5.1.
+# Windows PowerShell 5.1, then a real 64-bit PowerShell 7 exe (via Find-TIPwsh7,
+# which avoids the MSIX alias) so it works on a box without 5.1.
 function Get-TIElevationHost {
     $sub = if ([Environment]::Is64BitProcess) { 'System32' } else { 'Sysnative' }
     $win = Join-Path $env:WINDIR "$sub\WindowsPowerShell\v1.0\powershell.exe"
     if (Test-Path -LiteralPath $win) { return $win }
-    $pf  = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
-    $p7  = Join-Path $pf 'PowerShell\7\pwsh.exe'
-    if (Test-Path -LiteralPath $p7) { return $p7 }
-    $cmd = Get-Command 'pwsh.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd -and $cmd.Source) { return $cmd.Source }
+    $p7 = Find-TIPwsh7
+    if ($p7) { return $p7 }
     throw 'No 64-bit PowerShell host could be located for elevation.'
 }
 
