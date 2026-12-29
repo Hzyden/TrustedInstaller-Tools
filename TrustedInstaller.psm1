@@ -372,14 +372,51 @@ exit 0
         }
 
         # Resolve the PowerShell host that will run the marshalled command as
-        # TrustedInstaller: prefer Windows PowerShell 5.1 (what most scripts target
-        # today), then PowerShell 7 so it keeps working on machines without 5.1.
-        $powershellExe = $null
-        $winPs = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        if (Test-Path -LiteralPath $winPs -PathType Leaf) { $powershellExe = $winPs }
-        if (-not $powershellExe) {
-            $pwshCmd = Get-Command 'pwsh.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($pwshCmd -and $pwshCmd.Source) { $powershellExe = $pwshCmd.Source }
+        # TrustedInstaller. Match the edition of the *calling* session so a command
+        # written for the caller's PowerShell isn't silently downgraded to another
+        # edition: a PowerShell 7 caller gets a PowerShell 7 worker, a Windows
+        # PowerShell 5.1 caller gets 5.1. (This previously always preferred 5.1 when
+        # present, so a 7 caller's 7-only syntax - ternary, ??, &&/|| pipelines,
+        # $IsWindows - would fail under the 5.1 worker on any machine that still has
+        # 5.1, which today is every machine.) We require a 64-bit process above, so
+        # $PSHOME, System32 and ProgramW6432 all refer to the 64-bit hosts.
+
+        # Locate a 64-bit PowerShell 7 host: the running host if this very session is
+        # PowerShell 7 (the exact same binary - also covers portable/ZIP installs that
+        # aren't on PATH), then the canonical per-machine install path, then PATH.
+        $findPwsh7 = {
+            if ($PSVersionTable.PSEdition -eq 'Core' -and $PSHOME) {
+                $running = Join-Path $PSHOME 'pwsh.exe'
+                if (Test-Path -LiteralPath $running -PathType Leaf) { return $running }
+            }
+            $pf = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+            if ($pf) {
+                $canonical = Join-Path $pf 'PowerShell\7\pwsh.exe'
+                if (Test-Path -LiteralPath $canonical -PathType Leaf) { return $canonical }
+            }
+            $cmd = Get-Command 'pwsh.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cmd -and $cmd.Source) { return $cmd.Source }
+            return $null
+        }
+
+        # Locate the in-box 64-bit Windows PowerShell 5.1, then PATH as a last resort.
+        $findWinPs = {
+            $winPs = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            if (Test-Path -LiteralPath $winPs -PathType Leaf) { return $winPs }
+            $cmd = Get-Command 'powershell.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cmd -and $cmd.Source) { return $cmd.Source }
+            return $null
+        }
+
+        # Prefer the caller's edition; fall back to the other so a box with only one
+        # host still works (e.g. a future Windows that ships only PowerShell 7).
+        if ($PSVersionTable.PSEdition -eq 'Core') {
+            $powershellExe = & $findPwsh7
+            if (-not $powershellExe) { $powershellExe = & $findWinPs }
+        }
+        else {
+            $powershellExe = & $findWinPs
+            if (-not $powershellExe) { $powershellExe = & $findPwsh7 }
         }
         if (-not $powershellExe) {
             throw 'No PowerShell host (powershell.exe or pwsh.exe) could be located to run the command as TrustedInstaller.'
